@@ -1,3 +1,4 @@
+# evilginx2 fingerprint patcher — auto-sync CI/CD
 name: sync-patch-release
 
 on:
