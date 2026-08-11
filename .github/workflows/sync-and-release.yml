@@ -1,0 +1,192 @@
+name: sync-patch-release
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      patch_mode:
+        description: 'Patch mode (poly | remove | custom)'
+        required: false
+        default: 'poly'
+      custom_header:
+        description: '[custom] HTTP header name'
+        required: false
+        default: ''
+      custom_org:
+        description: '[custom] TLS cert Organization'
+        required: false
+        default: ''
+      custom_cn:
+        description: '[custom] TLS cert Root CA CommonName'
+        required: false
+        default: ''
+      force_rebuild:
+        description: 'Force rebuild even if release already exists (true/false)'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: kgretzky/evilginx2
+
+jobs:
+  check:
+    name: Check upstream
+    runs-on: ubuntu-latest
+    outputs:
+      new_release: ${{ steps.cmp.outputs.new_release }}
+      tag: ${{ steps.up.outputs.tag }}
+    steps:
+      - name: Get upstream tag
+        id: up
+        run: |
+          TAG=$(curl -sf \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${{ env.UPSTREAM }}/releases/latest" \
+            | jq -r '.tag_name')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Get fork tag
+        id: fork
+        run: |
+          TAG=$(curl -sf \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
+            | jq -r '.tag_name // "none"') || TAG="none"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Compare
+        id: cmp
+        run: |
+          UP="${{ steps.up.outputs.tag }}"
+          FK="${{ steps.fork.outputs.tag }}"
+          FORCE="${{ inputs.force_rebuild }}"
+          if [ "$UP" != "$FK" ] || [ "$FORCE" = "true" ]; then
+            echo "new_release=true" >> "$GITHUB_OUTPUT"
+            echo "New release: $UP  (fork: $FK)"
+          else
+            echo "new_release=false" >> "$GITHUB_OUTPUT"
+            echo "Already at $FK"
+          fi
+
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: check
+    if: needs.check.outputs.new_release == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - {goos: linux,   goarch: amd64, suffix: ''}
+          - {goos: linux,   goarch: arm64, suffix: ''}
+          - {goos: darwin,  goarch: amd64, suffix: ''}
+          - {goos: darwin,  goarch: arm64, suffix: ''}
+          - {goos: windows, goarch: amd64, suffix: '.exe'}
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream
+        run: |
+          git remote add upstream "https://github.com/${{ env.UPSTREAM }}.git"
+          git fetch upstream --tags
+          git checkout -B synced "upstream/master"
+
+      - name: Apply patch
+        run: |
+          MODE="${{ inputs.patch_mode || 'poly' }}"
+          ARGS="--mode $MODE"
+          if [ "$MODE" = "custom" ]; then
+            H="${{ inputs.custom_header }}"
+            O="${{ inputs.custom_org }}"
+            C="${{ inputs.custom_cn }}"
+            [ -n "$H" ] && ARGS="$ARGS --header \"$H\""
+            [ -n "$O" ] && ARGS="$ARGS --org \"$O\""
+            [ -n "$C" ] && ARGS="$ARGS --cn \"$C\""
+          fi
+          git checkout origin/master -- patch_evilginx.py README.md README.upstream.md
+          eval python3 patch_evilginx.py $ARGS
+
+      - name: Verify patch
+        run: |
+          echo "=== http_proxy.go ==="
+          grep -n "Evilginx\|getHomeDir.*X-E\|strings.Replace.*HOME_DIR" core/http_proxy.go \
+            && echo "WARNING: fingerprint strings still present" || echo "OK: clean"
+          echo "=== certdb.go ==="
+          grep -n "Evilginx" core/certdb.go \
+            && echo "WARNING: fingerprint strings still present" || echo "OK: clean"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          TAG="${{ needs.check.outputs.tag }}"
+          OUT="evilginx2-${TAG}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}"
+          go build -trimpath \
+            -ldflags="-s -w -X github.com/kgretzky/evilginx2/core.VERSION=${TAG}" \
+            -o "$OUT" .
+          echo "ARTIFACT=$OUT" >> "$GITHUB_ENV"
+          sha256sum "$OUT" > "${OUT}.sha256"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: |
+            ${{ env.ARTIFACT }}
+            ${{ env.ARTIFACT }}.sha256
+          retention-days: 1
+
+  release:
+    name: Publish release
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+          merge-multiple: true
+
+      - name: List
+        run: ls -lh dist/
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          MODE="${{ inputs.patch_mode || 'poly' }}"
+          UPSTREAM="${{ env.UPSTREAM }}"
+          REPO="${{ github.repository }}"
+          cat > /tmp/release_notes.md << NOTES
+          ## Patched release — upstream \`${TAG}\`
+
+          Synced from [\`${UPSTREAM}\`](https://github.com/${UPSTREAM}/releases/tag/${TAG}).
+
+          ### Patches applied (mode: \`${MODE}\`)
+          - **\`X-Evilginx\` header** — removed from all proxied requests (\`core/http_proxy.go\`)
+          - **TLS Root CA strings** — neutralised (\`core/certdb.go\`)
+
+          Use \`patch_evilginx.py\` to reproduce or customise the patch.
+          NOTES
+          gh release create "$TAG" dist/* \
+            --title "evilginx2 ${TAG} (patched)" \
+            --notes-file /tmp/release_notes.md \
+            --repo "$REPO"
